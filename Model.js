@@ -3,10 +3,14 @@
 // Pure helpers for the screensaver dim service. Everything here is a function of
 // its arguments so the QML layer only has to orchestrate calls.
 
-var screensaverClass = "org.omarchy.screensaver"
+// Omarchy 4.6 renders the screensaver as one wlr-layer-shell overlay per output
+// with this namespace. It is no longer a terminal window, so there is no
+// toplevel class to watch.
+var screensaverNamespace = "org.omarchy.screensaver"
 
-// Hyprland delivers window events both as a typed object (with parse()) and, on
-// some builds, as a plain string. Mirror the idle service and prefer parse().
+// Hyprland delivers layer events as `openlayer>>namespace` and
+// `closelayer>>namespace`; the same events can also arrive as a typed object
+// with parse(). Prefer parse() and fall back to splitting the raw payload.
 function eventParts(event, count) {
   try {
     if (event && event.parse) return event.parse(count)
@@ -15,28 +19,27 @@ function eventParts(event, count) {
   return String(event && event.data ? event.data : "").split(",")
 }
 
-// Reference-counted set of screensaver window addresses. `visible` adds or
-// removes one address; an empty address just recounts, which is what startup
-// uses to find out whether the service came up while a screensaver was running.
-function screensaverWindowsAfter(windows, address, visible) {
-  var key = String(address || "")
-  var next = {}
-  var count = 0
+function isScreensaverLayer(namespace) {
+  return String(namespace || "") === screensaverNamespace
+}
 
-  for (var existing in windows || {}) {
-    if (existing !== key && windows[existing]) {
-      next[existing] = true
-      count++
-    }
-  }
+// Reference count of the screensaver's layer surfaces. Hyprland emits one
+// openlayer/closelayer event per output, all with the same namespace, and
+// closelayer carries no address, so a counter is enough. Clamping at zero
+// makes a close after a forced reset (screensaver toggled off while running)
+// harmless.
+function layerCountAfter(count, namespace, opened) {
+  if (!isScreensaverLayer(namespace)) return Math.max(0, Number(count) || 0)
+  var next = (Number(count) || 0) + (opened ? 1 : -1)
+  return next < 0 ? 0 : next
+}
 
-  if (visible) {
-    if (!key) return { windows: next, count: count }
-    next[key] = true
-    count++
-  }
-
-  return { windows: next, count: count }
+// Hyprland does not replay events to a new client, so startup has to ask for
+// the surfaces that are already up. This counts every nested layer-surface
+// object with the screensaver namespace across monitors and levels.
+function layerCountCommand(hyprctlBin) {
+  return hyprctlBin + " layers -j | jq --arg ns " + shellQuote(screensaverNamespace) +
+    " -r '[.. | objects | select(.namespace? == $ns)] | length'"
 }
 
 // A bash body that records every enabled monitor's current brightness into the

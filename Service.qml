@@ -4,9 +4,14 @@ import Quickshell.Hyprland
 import Quickshell.Io
 import "Model.js" as Model
 
-// A headless singleton: watches for the Omarchy screensaver window, records the
-// current brightness of every enabled monitor, drops them to `dimPercent`, then
-// puts the recorded values back when the last screensaver window closes.
+// A headless singleton: watches the Omarchy screensaver's layer-shell
+// surfaces, records the current brightness of every enabled monitor, drops
+// them to `dimPercent`, then puts the recorded values back when the last
+// surface closes.
+//
+// Omarchy 4.6 replaced the terminal-based screensaver with a native
+// wlr-layer-shell overlay (namespace org.omarchy.screensaver), so this service
+// listens to openlayer/closelayer instead of openwindow/closewindow.
 //
 // The service is constructed with no QML parent (third-party services are
 // created with createObject(null)), and omarchy-shell keeps it alive in its
@@ -21,6 +26,7 @@ Item {
   property var manifest: null
 
   readonly property string brightnessBin: "omarchy-brightness-display"
+  readonly property string hyprctlBin: "hyprctl"
   readonly property int dimPercent: 1
   readonly property bool noOsd: true
 
@@ -32,10 +38,8 @@ Item {
   readonly property string togglesDir: (Quickshell.env("XDG_STATE_HOME") || root.home + "/.local/state") + "/omarchy/toggles"
   readonly property string screensaverDisabledPath: togglesDir + "/screensaver-off"
 
-  // address -> true, mirroring the idle service's bookkeeping so several
-  // screensaver windows on different monitors dim once and restore once.
-  property var screensaverWindows: ({})
-  property int screensaverWindowCount: 0
+  // Number of screensaver layer surfaces up right now, one per output.
+  property int screensaverSurfaces: 0
 
   // Tracks whether we're currently dimmed (have saved state)
   property bool isDimmed: false
@@ -47,12 +51,25 @@ Item {
   // Process runs and restore a stale value over a fresh one.
   property bool busy: false
 
+  // Reason of the running restore, so a startup restore can trigger the layer
+  // count that recovers a screensaver which was already up when the shell
+  // started.
+  property string lastRestoreReason: ""
+
+  // Bumped by every screensaver layer event. A startup count is discarded and
+  // retried if an event lands while hyprctl is answering, because the snapshot
+  // may predate that event.
+  property int layerEventSerial: 0
+  property int countedSerial: 0
+
   function log(message) {
     console.log("screensaver-dim:", message)
   }
 
   // The shell can start while a screensaver is already up, leaving 1% behind
-  // with nothing left to close it. Put the recorded values back on startup.
+  // with nothing left to close it. Put the recorded values back on startup,
+  // then ask Hyprland whether a screensaver is still running and dim again if
+  // it is.
   Component.onCompleted: {
     root.log("service started, state path " + root.statePath)
     // The stuck-state check runs first so a toggle-while-running situation is
@@ -68,37 +85,27 @@ Item {
 
   function handleHyprlandEvent(event) {
     var name = String(event && event.name ? event.name : "")
+    if (name !== "openlayer" && name !== "closelayer") return
 
-    if (name === "openwindow") {
-      // openwindow>>address,workspace,class,title
-      var open = root.eventParts(event, 4)
-      if (String(open[2] || "") === Model.screensaverClass) {
-        root.handleScreensaverWindowOpened(String(open[0] || ""))
-      }
-    } else if (name === "closewindow") {
-      // closewindow>>address
-      var close = root.eventParts(event, 1)
-      var address = String(close[0] || "")
-      if (root.screensaverWindows[address]) root.handleScreensaverWindowClosed(address)
-    }
+    var parts = root.eventParts(event, 1)
+    root.handleLayerEvent(String(parts[0] || ""), name === "openlayer")
   }
 
-  function handleScreensaverWindowOpened(address) {
-    var next = Model.screensaverWindowsAfter(root.screensaverWindows, address, true)
-    root.screensaverWindows = next.windows
-    root.screensaverWindowCount = next.count
+  function handleLayerEvent(namespace, opened) {
+    if (!Model.isScreensaverLayer(namespace)) return
 
-    // Only the 0 -> 1 edge dims, so a second screensaver monitor does not
+    root.layerEventSerial++
+    var next = Model.layerCountAfter(root.screensaverSurfaces, namespace, opened)
+    root.screensaverSurfaces = next
+    root.log("screensaver layer " + (opened ? "opened" : "closed") + ", count " + next)
+
+    // Only the 0 -> 1 edge dims, so a second screensaver output does not
     // overwrite the saved brightness with the already-dimmed value.
-    if (next.count === 1) root.dimBrightness("screensaver-opened")
-  }
-
-  function handleScreensaverWindowClosed(address) {
-    var next = Model.screensaverWindowsAfter(root.screensaverWindows, address, false)
-    root.screensaverWindows = next.windows
-    root.screensaverWindowCount = next.count
-
-    if (next.count === 0) root.restoreBrightness("screensaver-closed")
+    if (opened && next === 1) {
+      root.dimBrightness("screensaver-opened")
+    } else if (!opened && next === 0) {
+      root.restoreBrightness("screensaver-closed")
+    }
   }
 
   function dimBrightness(reason) {
@@ -118,9 +125,25 @@ Item {
       return
     }
     root.busy = true
+    root.lastRestoreReason = reason
     root.log("restoring saved brightness (" + reason + ")")
     restoreProcess.command = ["bash", "-lc", Model.restoreCommand(root.brightnessBin, root.statePath, root.noOsd)]
     restoreProcess.running = true
+  }
+
+  // Hyprland does not replay layer events, so a shell started mid-screensaver
+  // needs one query to learn what is already on screen.
+  function refreshScreensaverSurfaces(reason) {
+    if (root.busy) {
+      root.log("skip layer count (" + reason + "), busy")
+      return
+    }
+    root.busy = true
+    root.countedSerial = root.layerEventSerial
+    root.log("counting screensaver layers (" + reason + ")")
+    layerCountProcess.output = ""
+    layerCountProcess.command = ["bash", "-lc", Model.layerCountCommand(root.hyprctlBin)]
+    layerCountProcess.running = true
   }
 
   function isScreensaverDisabled() {
@@ -129,13 +152,13 @@ Item {
   }
 
   function checkForStuckState() {
-    // If screensaver is disabled but we still have dimmed state or tracked windows,
-    // this is a stuck state from toggling while screensaver was running
-    if (root.isScreensaverDisabled() && (root.isDimmed || root.screensaverWindowCount > 0)) {
-      root.log("detected stuck state: screensaver disabled but still dimmed/tracked (windows=" + root.screensaverWindowCount + ", dimmed=" + root.isDimmed + ")")
+    // If screensaver is disabled but we still have dimmed state or tracked
+    // surfaces, this is a stuck state from toggling while screensaver was
+    // running
+    if (root.isScreensaverDisabled() && (root.isDimmed || root.screensaverSurfaces > 0)) {
+      root.log("detected stuck state: screensaver disabled but still dimmed/tracked (surfaces=" + root.screensaverSurfaces + ", dimmed=" + root.isDimmed + ")")
       root.restoreBrightness("screensaver-disabled-while-running")
-      root.screensaverWindows = ({})
-      root.screensaverWindowCount = 0
+      root.screensaverSurfaces = 0
     }
   }
 
@@ -170,9 +193,45 @@ Item {
       onStreamFinished: root.log("restore stderr: " + this.text)
     }
     onExited: function(exitCode, exitStatus) {
+      var reason = root.lastRestoreReason
       root.busy = false
       root.isDimmed = false
-      root.log("restore exitCode=" + exitCode + " status=" + exitStatus)
+      root.log("restore exitCode=" + exitCode + " status=" + exitStatus + " (" + reason + ")")
+      if (reason === "startup") root.refreshScreensaverSurfaces("startup-recovery")
+    }
+  }
+
+  Process {
+    id: layerCountProcess
+    property string output: ""
+
+    stdout: StdioCollector {
+      onStreamFinished: layerCountProcess.output = String(this.text)
+    }
+    stderr: StdioCollector {
+      onStreamFinished: root.log("layer count stderr: " + this.text)
+    }
+    onExited: function(exitCode, exitStatus) {
+      root.busy = false
+      var text = String(layerCountProcess.output).trim()
+      var count = parseInt(text, 10)
+      root.log("layer count exitCode=" + exitCode + " status=" + exitStatus + " output=" + text)
+
+      if (exitCode !== 0 || isNaN(count) || count < 0) {
+        root.log("keeping screensaver layer count " + root.screensaverSurfaces)
+        return
+      }
+
+      // A layer opened or closed while hyprctl was answering. The snapshot may
+      // predate it; the event already updated the count, so query again rather
+      // than clobbering it with stale data.
+      if (root.layerEventSerial !== root.countedSerial) {
+        root.refreshScreensaverSurfaces("event-during-count")
+        return
+      }
+
+      root.screensaverSurfaces = count
+      if (count > 0 && !root.isDimmed) root.dimBrightness("startup-recovered")
     }
   }
 
